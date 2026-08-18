@@ -144,3 +144,46 @@ def test_classification_is_frozen() -> None:
     c = CcFailureClassification(kind="x", user_message="y", matched_source="z")
     with pytest.raises((AttributeError, TypeError)):
         c.kind = "other"  # type: ignore[misc]
+
+
+def test_transport_pattern_is_retryable() -> None:
+    """A connection dropped mid-response destroyed the turn without the
+    request itself being at fault, so a retry can plausibly succeed.
+    Observed in production on 2026-08-16 and 2026-08-17, where it silently
+    cost the daily reflection its slot."""
+    result = classify_cc_failure(
+        [
+            (
+                "API Error: Connection closed mid-response. "
+                "The response above may be incomplete."
+            )
+        ]
+    )
+    assert result is not None, "a dropped connection must be classified"
+    assert result.kind == "transport", f"expected transport, got {result.kind!r}"
+    assert result.retryable, "the request was never at fault — a retry can succeed"
+
+
+def test_rate_limit_is_retryable() -> None:
+    """Rate limiting clears on its own, so the caller may try again."""
+    result = classify_cc_failure(["API Error: 429 rate limit exceeded"])
+    assert result is not None
+    assert result.retryable, "a rate limit lifts without anyone intervening"
+
+
+@pytest.mark.parametrize(
+    "text, kind",
+    [
+        ("invalid api key", "auth"),
+        ("usage limit reached, credits exhausted", "quota"),
+        ("there was an issue with the selected model", "model-access"),
+    ],
+)
+def test_operator_action_failures_are_not_retryable(text: str, kind: str) -> None:
+    """These need a human to change a token, top up, or fix an env var. A
+    retry loop can never clear them, so callers must not treat them as
+    worth repeating."""
+    result = classify_cc_failure([text])
+    assert result is not None, f"{kind} must be classified"
+    assert result.kind == kind
+    assert not result.retryable, f"{kind} cannot resolve itself — retrying spins"

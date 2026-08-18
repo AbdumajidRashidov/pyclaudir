@@ -158,3 +158,61 @@ async def test_dropped_text_delivers_and_fires_on_success() -> None:
         assert hooks.reverted == [], "on_failure must not fire when text was delivered"
     finally:
         await eng.stop()
+
+
+TRANSPORT_ERROR = (
+    "API Error: Connection closed mid-response. The response above may be incomplete."
+)
+
+
+@pytest.mark.asyncio
+async def test_transport_error_reverts_instead_of_consuming_the_slot() -> None:
+    """A connection dropped mid-turn destroyed the turn — CC never reached a
+    result. on_failure must fire so the claimed reminder goes back to pending
+    and re-fires, instead of the recurring cron advancing past a slot that
+    never ran. Production 2026-08-16 and 2026-08-17: two daily reflections
+    were logged as "delivered" after exactly this error."""
+    worker = FakeWorker()
+    eng = Engine(worker, _CFG, EngineOptions(debounce_ms=20))
+    hooks = _Hooks()
+
+    await eng.start()
+    try:
+        await eng.submit(
+            _msg("hi", mid=1), on_success=hooks.on_success, on_failure=hooks.on_failure
+        )
+        await asyncio.sleep(0.08)
+        assert worker.sent, "turn did not start"
+
+        worker.feed(TurnResult(api_error=TRANSPORT_ERROR))
+        await asyncio.sleep(0.05)
+        assert hooks.succeeded == [], "a destroyed turn must not count as delivered"
+        assert hooks.reverted == [1], "on_failure must fire so the reminder retries"
+    finally:
+        await eng.stop()
+
+
+@pytest.mark.asyncio
+async def test_liveness_wedge_reverts_instead_of_consuming_the_slot() -> None:
+    """The watchdog killed the subprocess mid-turn, so CC never finished the
+    work. Same contract as a crash: revert the claim so the next tick retries.
+    Production 2026-08-15: the turn was killed in the same second it was sent
+    and the day's reflection was still marked delivered."""
+    worker = FakeWorker()
+    eng = Engine(worker, _CFG, EngineOptions(debounce_ms=20))
+    hooks = _Hooks()
+
+    await eng.start()
+    try:
+        await eng.submit(
+            _msg("hi", mid=1), on_success=hooks.on_success, on_failure=hooks.on_failure
+        )
+        await asyncio.sleep(0.08)
+        assert worker.sent, "turn did not start"
+
+        worker.feed(TurnResult(aborted_reason="liveness-wedge"))
+        await asyncio.sleep(0.05)
+        assert hooks.succeeded == [], "a killed turn must not count as delivered"
+        assert hooks.reverted == [1], "on_failure must fire so the reminder retries"
+    finally:
+        await eng.stop()

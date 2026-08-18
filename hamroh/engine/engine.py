@@ -635,6 +635,11 @@ class Engine(TypingIndicatorMixin):
           breaker killed the turn. CC saw the messages before the abort, so
           success callbacks fire — reminders advance and don't loop on a
           poisoned state.
+        - ``liveness-wedge``: the watchdog judged the subprocess dead and
+          killed it. CC never finished the work, which is the same position
+          a crash leaves us in, so ``on_failure`` fires and the reminder
+          retries. Firing success here silently costs a recurring reminder
+          its slot — the cron advances past a run that never happened.
         Neither path kicks ``_pending`` — the subprocess is mid-respawn.
         """
         if result.aborted_reason == "session-reset":
@@ -650,6 +655,9 @@ class Engine(TypingIndicatorMixin):
         if result.text_blocks:
             await self._deliver_text_to_chats("\n\n".join(result.text_blocks))
         self._turn.active_chats.clear()
+        if result.aborted_reason == "liveness-wedge":
+            await self._fail_turn_callbacks()
+            return
         await self._fire_turn_callbacks()
 
     async def _handle_api_error_turn(self, result: "TurnResult") -> None:
@@ -661,10 +669,16 @@ class Engine(TypingIndicatorMixin):
         fix it and would lose context. Anything else (usage-policy
         refusal, context overflow) has poisoned the session history —
         every resumed turn replays the rejected content — so we notify
-        the user and respawn CC fresh. Callbacks fire either way: CC saw
-        the messages and retrying identical content fails
-        deterministically (tool-error-limit precedent). ``_pending`` is
-        not kicked — the subprocess is mid-respawn.
+        the user and respawn CC fresh, and success callbacks fire because
+        retrying identical content fails deterministically
+        (tool-error-limit precedent).
+
+        A *retryable* classification is the exception: a dropped
+        connection or a rate limit destroyed the turn without ever
+        judging its content, so ``on_failure`` fires and the caller
+        retries. Firing success there costs a recurring reminder its slot
+        for a fault that clears on its own. ``_pending`` is not kicked —
+        the subprocess is mid-respawn.
         """
         classification = classify_cc_failure(
             [result.api_error or "", *result.text_blocks]
@@ -672,7 +686,10 @@ class Engine(TypingIndicatorMixin):
         if classification is not None:
             self._alert_classified(classification)
             self._turn.active_chats.clear()
-            await self._fire_turn_callbacks()
+            if classification.retryable:
+                await self._fail_turn_callbacks()
+            else:
+                await self._fire_turn_callbacks()
             return
 
         log.error("turn failed with API error: %s", result.api_error)

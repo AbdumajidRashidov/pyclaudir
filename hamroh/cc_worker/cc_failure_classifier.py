@@ -27,15 +27,36 @@ class CcFailurePattern:
     :attr user_message: the owner-facing message. Kept short and action-
         oriented; operator-specific detail (env-var names, paths) is fine
         because every failure notice is routed to the owner.
+    :attr retryable: True when the same request can plausibly succeed if
+        sent again without anyone intervening — the failure destroyed the
+        turn but never judged its content. Callers with a claimed unit of
+        work (the reminder loop) retry these instead of consuming the slot.
+        False for anything needing a human to act: retrying can never clear
+        it, so the loop would only spin.
     """
 
     kind: str
     keywords: tuple[str, ...]
     user_message: str
+    retryable: bool = False
 
 
 #: Ordered from most specific to most generic. First match wins.
 CC_FAILURE_PATTERNS: tuple[CcFailurePattern, ...] = (
+    CcFailurePattern(
+        kind="transport",
+        keywords=(
+            "connection closed",
+            "connection reset",
+            "connection error",
+            "connection aborted",
+        ),
+        user_message=(
+            "⚠️ The connection to Claude dropped mid-answer. "
+            "Nothing was wrong with the request — I'll try it again."
+        ),
+        retryable=True,
+    ),
     CcFailurePattern(
         kind="model-access",
         keywords=(
@@ -88,6 +109,7 @@ CC_FAILURE_PATTERNS: tuple[CcFailurePattern, ...] = (
             "⚠️ I've been rate-limited by the API. "
             "Give me a moment and try again shortly."
         ),
+        retryable=True,
     ),
 )
 
@@ -99,6 +121,7 @@ class CcFailureClassification:
     kind: str
     user_message: str
     matched_source: str  # the substring of the source where the pattern matched
+    retryable: bool = False
 
 
 def classify_cc_failure(
@@ -129,5 +152,6 @@ def classify_cc_failure(
                         kind=pattern.kind,
                         user_message=pattern.user_message,
                         matched_source=snippet,
+                        retryable=pattern.retryable,
                     )
     return None
