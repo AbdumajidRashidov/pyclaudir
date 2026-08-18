@@ -13,6 +13,7 @@ import logging
 import pytest
 
 from hamroh.helpers.owner_log_notifier import (
+    RETRIED_COOLDOWN_S,
     OwnerLogHandler,
     _format_record,
     to_plain_text,
@@ -194,3 +195,76 @@ def test_to_plain_text_strips_tags_and_unescapes() -> None:
 
     # Then tags are gone and entities are restored to their literal characters
     assert plain == "⚠️ ERROR\na < b & c", "fallback must be readable plain text"
+
+
+def _source_record(name: str, msg: str, created: float) -> logging.LogRecord:
+    """An ERROR record attributed to a specific logger."""
+    record = logging.LogRecord(name, logging.ERROR, __file__, 1, msg, None, None)
+    record.created = created
+    return record
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_self_retried_polling_errors_sends_one_dm() -> None:
+    """PTB logs every failed getUpdates poll at ERROR and then retries forever,
+    so a host resuming from sleep emits a burst of them and the bot recovers
+    unaided. The message-level dedup does not contain it: each record carries
+    its own traceback, so no two are identical and every one would page the
+    owner. Throttle on the source instead."""
+    sent: list[str] = []
+    handler = OwnerLogHandler(
+        lambda text: _append(sent, text), asyncio.get_running_loop()
+    )
+
+    for i in range(4):
+        handler.emit(
+            _source_record(
+                "telegram.ext.Updater",
+                f"Exception happened while polling for updates. (attempt {i})",
+                created=1000.0 + i,
+            )
+        )
+    await _drain()
+
+    assert len(sent) == 1, (
+        f"a burst of self-retried polling errors sent {len(sent)} DMs; the "
+        "owner has nothing to act on until the condition persists"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_persistent_polling_outage_still_reaches_the_owner() -> None:
+    """Silence would be the wrong fix: if polling never recovers the bot is
+    deaf, and the owner must eventually hear about it. One DM per long cooldown
+    keeps that signal while dropping the wake-up noise."""
+    sent: list[str] = []
+    handler = OwnerLogHandler(
+        lambda text: _append(sent, text), asyncio.get_running_loop()
+    )
+
+    handler.emit(_source_record("telegram.ext.Updater", "poll failed", 1000.0))
+    handler.emit(
+        _source_record(
+            "telegram.ext.Updater", "poll failed", 1000.0 + RETRIED_COOLDOWN_S + 1
+        )
+    )
+    await _drain()
+
+    assert len(sent) == 2, "a fault outlasting the cooldown must reach the owner"
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_error_is_never_throttled_by_its_source() -> None:
+    """Only libraries that retry on their own schedule are throttled. The
+    codebase's own errors are one-shot and actionable — delaying them by an
+    hour would be a far worse bug than the noise this fixes."""
+    sent: list[str] = []
+    handler = OwnerLogHandler(
+        lambda text: _append(sent, text), asyncio.get_running_loop()
+    )
+
+    handler.emit(_source_record("hamroh.engine", "turn failed", 1000.0))
+    handler.emit(_source_record("hamroh.cc_worker", "worker died", 1001.0))
+    await _drain()
+
+    assert len(sent) == 2, "application errors must reach the owner immediately"

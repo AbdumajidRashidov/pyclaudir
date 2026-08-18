@@ -11,10 +11,12 @@ one the current turn is answering), so the owner can jump straight to it.
 Transient, self-healing conditions stay below ERROR (e.g. CC's own
 ``api_retry`` on an overloaded API) and are deliberately not forwarded.
 
-Flooding is contained two ways: identical messages are suppressed for
-``cooldown_s`` after the first, and the handler never forwards a record
-produced while it is itself sending (reentrancy guard), so a failed send
-cannot cascade into more owner DMs.
+Flooding is contained three ways: identical messages are suppressed for
+``_COOLDOWN_S`` after the first; records from libraries that retry on their own
+schedule are throttled per source for ``RETRIED_COOLDOWN_S`` (see
+:data:`RETRIED_LOGGERS`); and the handler never forwards a record produced while
+it is itself sending (reentrancy guard), so a failed send cannot cascade into
+more owner DMs.
 """
 
 from __future__ import annotations
@@ -43,6 +45,18 @@ _COOLDOWN_S = 60.0
 #: any quoted-message refs) is capped safely under that so it always delivers.
 _TELEGRAM_LIMIT = 4000
 
+#: Loggers whose ERROR records the emitting library already retries by itself.
+#: PTB's Updater logs every failed ``getUpdates`` at ERROR and then retries
+#: indefinitely, so one DNS blip — a host resuming from sleep, say — emits a
+#: burst and the bot recovers unaided. The message-level dedup cannot contain
+#: it: each record carries its own traceback, so no two texts are identical.
+RETRIED_LOGGERS = frozenset({"telegram.ext.Updater"})
+
+#: How often a throttled source may reach the owner. Long, because a single
+#: failed poll needs no action — but not silent, because a fault that outlasts
+#: this one really does mean the bot has gone deaf and someone must look.
+RETRIED_COOLDOWN_S = 3600.0
+
 
 class OwnerLogHandler(logging.Handler):
     """Root-logger handler that DMs the owner on ERROR-and-above records."""
@@ -64,12 +78,15 @@ class OwnerLogHandler(logging.Handler):
         self._loop = loop
         self._link_provider = link_provider
         self._last_sent: dict[str, float] = {}
+        self._last_from_source: dict[str, float] = {}
         self._sending = False
 
     def emit(self, record: logging.LogRecord) -> None:
         """Schedule an owner DM for this record, if it clears the guards."""
         if self._sending:
             return  # a send is in flight; its own logs must not loop back
+        if self._is_throttled_source(record):
+            return
         text = self._with_cause_link(_format_record(record))
         if self._is_duplicate(text, record.created):
             return
@@ -78,6 +95,21 @@ class OwnerLogHandler(logging.Handler):
             self._loop.call_soon_threadsafe(self._spawn, text)
         except RuntimeError:
             pass  # loop already closed during shutdown — nothing to do
+
+    def _is_throttled_source(self, record: logging.LogRecord) -> bool:
+        """True when a self-retrying library logged again inside its cooldown.
+
+        Keyed on the logger, not the message, because every retry carries a
+        different traceback. Records from anywhere else are never delayed —
+        the codebase's own errors are one-shot and actionable.
+        """
+        if record.name not in RETRIED_LOGGERS:
+            return False
+        last = self._last_from_source.get(record.name)
+        if last is not None and record.created - last < RETRIED_COOLDOWN_S:
+            return True
+        self._last_from_source[record.name] = record.created
+        return False
 
     def _with_cause_link(self, text: str) -> str:
         """Append a reference to the message that caused this error, if any.
