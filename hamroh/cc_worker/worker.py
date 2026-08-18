@@ -471,6 +471,15 @@ class CcWorker(CcEventHandlerMixin):
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("cc worker not started")
         self._current_turn = TurnResult()
+        # Start the wedge clock with the turn. ``_wedge_silence`` only looks at
+        # the activity stamp while a turn is in flight, so idle silence between
+        # turns is deliberately invisible — but the stamp itself keeps ageing
+        # through that idle stretch. Without this reset the whole gap since the
+        # last turn is charged to the turn opening right now, and the watchdog
+        # kills the subprocess on its first poll (seen in production: a reminder
+        # turn terminated in the same second it was sent, "no activity for
+        # 68401s (timeout=600s)").
+        self._last_event_at = time.monotonic()
         self._awaiting_turn_init = True
         self._reset_tool_error_state()
         log_cc_user(text)

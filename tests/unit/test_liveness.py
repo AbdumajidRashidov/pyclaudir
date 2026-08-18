@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -209,3 +209,35 @@ def test_last_event_at_is_initialized() -> None:
         worker = CcWorker(_spec(td_path), Config.for_test(td_path))
         assert hasattr(worker, "_last_event_at")
         assert isinstance(worker._last_event_at, float)
+
+
+@pytest.mark.asyncio
+async def test_turn_start_resets_the_wedge_clock(tmp_path: Path) -> None:
+    """Given hours of idle silence, when a new turn opens, then the wedge
+    clock restarts from that turn rather than inheriting the idle gap.
+
+    ``_wedge_silence`` ignores silence while ``_current_turn`` is None, so an
+    idle stretch stays invisible *until* a turn begins. If opening the turn
+    leaves the stale activity stamp in place, that whole stretch is suddenly
+    read as mid-turn silence and the watchdog kills the subprocess on its very
+    first poll — before the model has had any chance to answer. Observed in
+    production on 2026-08-15: a reminder turn was terminated in the same
+    second it was sent, with "no activity for 68401s (timeout=600s)".
+    """
+    worker = CcWorker(_spec(tmp_path), Config.for_test(tmp_path))
+    worker._proc = MagicMock()
+    worker._proc.returncode = None
+    worker._proc.stdin = MagicMock(drain=AsyncMock())
+
+    # Idle since yesterday's turn: no stdout event, no MCP tool call.
+    idle_seconds = 68401.0
+    worker._last_event_at = time.monotonic() - idle_seconds
+    worker.heartbeat._last = time.monotonic() - idle_seconds
+
+    await worker.send("<reminder>run the daily job</reminder>")
+
+    assert worker._current_turn is not None, "send must open a turn"
+    assert worker._wedge_silence() is None, (
+        "a turn that just opened has not been silent for the idle gap that "
+        "preceded it — the watchdog must grant it the full timeout"
+    )
